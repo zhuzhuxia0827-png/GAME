@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D量子流体星体 - 极致丝滑全屏系统</title>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    
+    <script src="https://fastly.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://fastly.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        * { box-sizing: border-box; }
+        body, html {
+            margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+            background-color: #000003; font-family: system-ui, sans-serif;
+        }
+        #canvas-container { width: 100%; height: 100%; position: absolute; z-index: 1; }
+        #webcam-preview {
+            position: absolute; bottom: 20px; right: 20px; width: 160px; height: 120px;
+            border-radius: 12px; border: 2px solid rgba(0, 170, 255, 0.4);
+            transform: scaleX(-1); z-index: 10; background: #000;
+            box-shadow: 0 0 20px rgba(0, 170, 255, 0.3);
+        }
+        #ui-panel {
+            position: absolute; top: 20px; left: 20px; z-index: 10; color: white;
+            background: rgba(4, 6, 15, 0.75); backdrop-filter: blur(20px);
+            padding: 25px; border-radius: 20px; border: 1px solid rgba(0, 170, 255, 0.15);
+            pointer-events: none; min-width: 300px;
+            box-shadow: 0 15px 50px rgba(0, 0, 0, 0.7);
+        }
+        h1 { margin: 0 0 15px 0; font-size: 20px; color: #fff; letter-spacing: 2px; font-weight: 300; }
+        h1 strong { color: #00bfff; font-weight: bold; text-shadow: 0 0 10px rgba(0,170,255,0.5); }
+        .status-item { margin: 10px 0; font-size: 13px; color: #aaa; display: flex; justify-content: space-between; }
+        .status-val { font-weight: bold; color: #fff; }
+        .highlight { color: #00ffcc; }
+        #fullscreen-btn {
+            margin-top: 15px; width: 100%; background: linear-gradient(135deg, rgba(0, 170, 255, 0.4), rgba(0, 50, 255, 0.4));
+            color: white; border: 1px solid rgba(0, 170, 255, 0.5); padding: 12px; border-radius: 10px;
+            cursor: pointer; pointer-events: auto; transition: all 0.3s ease; font-size: 14px; font-weight: bold; letter-spacing: 1px;
+        }
+        #fullscreen-btn:hover { background: linear-gradient(135deg, rgba(0, 170, 255, 0.6), rgba(0, 50, 255, 0.6)); box-shadow: 0 0 25px rgba(0, 170, 255, 0.5); }
+    </style>
+</head>
+<body>
+
+    <div id="canvas-container"></div>
+    <video id="webcam-preview" autoplay playsinline></video>
+
+    <div id="ui-panel">
+        <h1><strong>QUANTUM</strong> · 量子流体星体</h1>
+        <div class="status-item"><span>AI 阻尼滤波抗噪:</span><span id="ai-status" class="status-val highlight">初始化中...</span></div>
+        <div class="status-item"><span>智能手势识别:</span><span id="gesture-status" class="status-val">探测中</span></div>
+        <div class="status-item"><span>测算视距:</span><span id="camera-dist" class="status-val">0.00</span></div>
+        <div class="status-item"><span>旋转极角:</span><span id="camera-angle" class="status-val">0.00°</span></div>
+        <button id="fullscreen-btn">进入全屏艺术装置模式</button>
+    </div>
+
+<script>
+let scene, camera, renderer, clock;
+let planetParticles, ring1Particles, ring2Particles;
+
+// 运镜核心参数
+let camRadius = 25; let camTheta = 0;
+let targetCamRadius = 25; let targetCamTheta = 0;
+const minCamRadius = 11.0; const maxCamRadius = 55;
+
+// 手势信号物理滤波缓存（全局作用域声明，杜绝语法错误）
+let smoothDx = 0, smoothDy = 0, smoothHandSize = 0;
+let isFirstSignalFrame = true;
+let prevHandAngle = null;
+let lastSize = null; // 成功记住历史手掌尺寸
+
+const uiAI = document.getElementById('ai-status');
+const uiGesture = document.getElementById('gesture-status');
+const uiDist = document.getElementById('camera-dist');
+const uiAngle = document.getElementById('camera-angle');
+
+initThree();
+initParticles();
+initMediaPipe();
+initFullScreenLogic();
+animate();
+
+function initThree() {
+    container = document.getElementById('canvas-container');
+    scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x000003, 0.012);
+
+    camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 1000);
+    updateCameraPosition();
+
+    renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.toneMapping = THREE.ACESFilmicToneMapping; // 电影级色彩映射
+    renderer.toneMappingExposure = 2.2;               // 高光强能量输出
+    container.appendChild(renderer.domElement);
+
+    clock = new THREE.Clock();
+    window.addEventListener('resize', onWindowResize);
+}
+
+function initParticles() {
+    const pTexture = createHighIntensityGlowTexture();
+
+    // ==========================================
+    // 【修复和优化】：高密度几何球体，取消形体扭曲代码，回归正球体。
+    // ==========================================
+    // 增加细分参数到 (5, 30)，使其在不应用 Shader 波动前，成为完美圆滑的正球体。
+    const pointsplanetGeometry = new THREE.IcosahedronGeometry(5.2, 30); 
+    const planetCount = pointsplanetGeometry.attributes.position.count;
+    
+    const planetOffsets = new Float32Array(planetCount);
+    for (let i = 0; i < planetCount; i++) planetOffsets[i] = Math.random() * Math.PI * 2;
+    pointsplanetGeometry.setAttribute('offset', new THREE.BufferAttribute(planetOffsets, 1));
+
+    planetParticles = new THREE.Points(pointsplanetGeometry, new THREE.ShaderMaterial({
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        uniforms: {
+            uTime: { value: 0 },
+            uTexture: { value: pTexture },
+            uColor: { value: new THREE.Color(0x00bfff) },
+            // 【改动：降低浓稠度】：粒子尺寸缩小，从 2.2 -> 1.6
+            uSize: { value: Math.min(window.devicePixelRatio, 2) * 1.6 }, 
+        },
+        vertexShader: `
+            uniform float uTime;
+            uniform float uSize;
+            attribute float offset;
+            varying float vAlpha;
+
+            void main() {
+                vec3 vPos = position;
+                
+                // 完美的正球体内部剪切流动（根据高度Y进行纬度差自转，不破坏外表圆形轮廓）
+                float swirlSpeed = sin(position.y * 0.3) * 0.4 + 0.2;
+                float angle = uTime * swirlSpeed;
+                float s = sin(angle); float c = cos(angle);
+                vPos.xz *= mat2(c, -s, s, c); 
+
+                // --- 【改动：球体波动】：基于流体波动方程和柏林噪声模拟，让大球表面起伏。 ---
+                vec3 waveNormal = normalize(vPos); // 使用旋转后的顶点法线（球心指向顶点）
+                // 复杂流体波动公式：多个不同频率的正弦波叠加，产生不规则的起伏。
+                float ripple = sin(uTime * 1.5 + offset * 5.0) * 0.25 // 整体缓慢起伏
+                             + cos(uTime * 0.8 + position.y * 0.7) * 0.15; // 局部噪声波浪
+                
+                vPos += waveNormal * ripple; // 顶点顺着法线径向位移
+
+                vec4 mvPosition = modelViewMatrix * vec4(vPos, 1.0);
+                gl_Position = projectionMatrix * mvPosition;
+                // 【改动：降低浓稠度】：调整粒子尺寸计算常数，让光点更细（从 65.0 -> 50.0）
+                gl_PointSize = uSize * (50.0 / -mvPosition.z); 
+                vAlpha = 0.85 + sin(offset + uTime * 2.0) * 0.15; // 呼吸闪烁感
+            }
+        `,
+        fragmentShader: `
+            uniform vec3 uColor;
+            uniform sampler2D uTexture;
+            varying float vAlpha;
+            void main() {
+                if (gl_PointCoord.x < 0.01 || gl_PointCoord.y < 0.01) discard;
+                vec4 texColor = texture2D(uTexture, gl_PointCoord);
+                // --- 【改动：降低浓稠度】：能量倍数降低（从 3.0 -> 1.8），让光点变浅、变深邃 ---
+                gl_FragColor = vec4(uColor * 1.8, vAlpha) * texColor; 
+            }
+        `
+    }));
+    planetParticles.rotation.z = 0.4; 
+    scene.add(planetParticles);
+
+    // ==========================================
+    // 【高级感流动星环】：注入流体波动方程
+    // ==========================================
+    // 增加细分和波动公式，取消僵硬的同相位旋转。
+    ring1Particles = createFluidRing(8.0, 13.0, 20000, 0x00ffff, 1.0, pTexture, 1.0);  // 青色霓虹流体
+    ring2Particles = createFluidRing(14.0, 20.0, 15000, 0x0066ff, 0.8, pTexture, -0.8); // 深蓝色霓虹流体
+    
+    planetParticles.add(ring1Particles);
+    planetParticles.add(ring2Particles); // 星环附加到球体 Group，统一整体倾斜
+}
+
+// 辅助函数：创建差异化流动材质的星环
+function createFluidRing(innerR, outerR, count, color, pSizeScale, texture, directionSign) {
+    const geometry = new THREE.BufferGeometry();
+    const positions = new Float32Array(count * 3);
+    const radius = new Float32Array(count);
+    const offsetTheta = new Float32Array(count);
+
+    for (let i = 0; i < count; i++) {
+        const r = THREE.MathUtils.randFloat(innerR, outerR);
+        const theta = Math.random() * Math.PI * 2;
+        // 初始化位置
+        positions[i * 3] = r * Math.cos(theta);
+        positions[i * 3 + 1] = (Math.random() - 0.5) * 0.2; // 纵深微弱抖动
+        positions[i * 3 + 2] = r * Math.sin(theta);
+        
+        radius[i] = r; // 存储径向距离，作为 Shader 微分旋转依据
+        offsetTheta[i] = theta; // 存储起始相位
+    }
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('radius', new THREE.BufferAttribute(radius, 1));
+    geometry.setAttribute('offsetTheta', new THREE.BufferAttribute(offsetTheta, 1));
+
+    return new THREE.Points(geometry, new THREE.ShaderMaterial({
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        uniforms: {
+            uTime: { value: 0 },
+            uTexture: { value: texture },
+            uColor: { value: new THREE.Color(color) },
+            // 【改动：降低浓稠度】：星环粒子基础尺寸缩小（从 1.5 -> 1.1）
+            uSize: { value: Math.min(window.devicePixelRatio, 2) * pSizeScale * 1.1 },
+        },
+        vertexShader: `
+            uniform float uTime;
+            uniform float uSize;
+            attribute float radius;
+            attribute float offsetTheta;
+            varying float vAlpha;
+            void main() {
+                vec3 vPos = position;
+                
+                // 1. 微分速度（K/sqrt(r^3)）：离核心越近转得越快。
+                float diffSpeed = 1.2 / sqrt(radius);
+                float currentTheta = offsetTheta + (uTime * diffSpeed * 1.2 * ${directionSign.toFixed(1)}); 
+                
+                // --- 【高级感核心 2：流体波动方程】 ---
+                // 取消纯圆，引入径向海浪起伏（真正的流体喷涌感）
+                // 使用 (uTime + theta * k) 产生像浪潮一样沿着星环飞奔的波动效果
+                float radialWave = sin(radius * 2.5 - uTime * 3.5 + offsetTheta * 3.0) * 0.25;
+                float finalRadius = radius + radialWave;
+                
+                vPos.x = finalRadius * cos(currentTheta);
+                // Y轴也像海浪一样起伏抖动，彻底打破扁平僵硬
+                vPos.y += sin(offsetTheta * 4.0 + uTime * 2.0) * 0.35;
+                vPos.z = finalRadius * sin(currentTheta);
+
+                vec4 mvPosition = modelViewMatrix * vec4(vPos, 1.0);
+                gl_Position = projectionMatrix * mvPosition;
+                // 【改动：降低浓稠度】：星环光点尺寸也变细（从 85.0 -> 65.0）
+                gl_PointSize = uSize * (65.0 / -mvPosition.z); 
+                vAlpha = 1.0; 
+            }
+        `,
+        fragmentShader: `
+            uniform vec3 uColor;
+            uniform sampler2D uTexture;
+            void main() {
+                if (gl_PointCoord.x < 0.01 || gl_PointCoord.y < 0.01) discard;
+                vec4 texColor = texture2D(uTexture, gl_PointCoord);
+                // --- 【改动：降低浓稠度】：星环发光倍数从 2.5 -> 1.5 ---
+                gl_FragColor = vec4(uColor * 1.5, 1.0) * texColor; 
+            }
+        `
+    }));
+}
+
+// ==========================================
+// 【重要优化：降低浓稠度】：重写粒子贴图生成，使光点核心更亮、边缘更深邃、不粗糙。
+// ==========================================
+function createHighIntensityGlowTexture() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 64; canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+    // 【改动：光点变细】：核心白色最亮部分大大缩小 (0 -> 0.05)
+    gradient.addColorStop(0, 'rgba(255,255,255,1.0)');     
+    // 【改动：降低浓稠度】：霓虹色部分透明度提高、范围扩大 (0.2 -> 0.3)
+    gradient.addColorStop(0.3, 'rgba(120,220,255,1.0)');   
+    // 【改动：提升质感】：蔚蓝色霓虹光晕更浓郁、不刺眼 (0.5 -> 0.7)
+    gradient.addColorStop(0.7, 'rgba(0,110,255,0.7)');     
+    gradient.addColorStop(1, 'rgba(0,0,0,0)'); // 边界淡出
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, 64, 64);
+    return new THREE.CanvasTexture(canvas);
+}
+
+function initMediaPipe() {
+    const videoElement = document.getElementById('webcam-preview');
+    const hands = new Hands({ locateFile: (file) => `https://fastly.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+    hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.55, minTrackingConfidence: 0.55 });
+    hands.onResults(onHandResults);
+    const cameraUtils = new Camera(videoElement, {
+        onFrame: async () => { await hands.send({ image: videoElement }); },
+        width: 640, height: 480
+    });
+    cameraUtils.start().then(() => { uiAI.innerText = "抗噪硬件级加速 🟢"; });
+}
+
+function onHandResults(results) {
+    if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+        uiGesture.innerText = "未检测到手部";
+        prevHandAngle = null;
+        return;
+    }
+    const landmarks = results.multiHandLandmarks[0];
+    const wrist = landmarks[0];
+    const middleMCP = landmarks[9];
+    
+    const rawDx = middleMCP.x - wrist.x;
+    const rawDy = middleMCP.y - wrist.y;
+    const rawHandSize = Math.hypot(rawDx, rawDy);
+
+    // --- 【抗噪核心】：0.75:0.25 经典阻尼滤波公式，吃掉空气里的颤抖高频噪点 ---
+    if (isFirstSignalFrame) {
+        smoothDx = rawDx; smoothDy = rawDy; smoothHandSize = rawHandSize;
+        isFirstSignalFrame = false;
+    } else {
+        // Coefficient (0.75) eats 75% noise, (0.25) updates 25% new position. Silky smooth!
+        smoothDx = smoothDx * 0.75 + rawDx * 0.25;
+        smoothDy = smoothDy * 0.75 + rawDy * 0.25;
+        smoothHandSize = smoothHandSize * 0.75 + rawHandSize * 0.25;
+    }
+
+    const currentAngle = Math.atan2(smoothDy, smoothDx);
+    if (prevHandAngle !== null) {
+        let angleDelta = currentAngle - prevHandAngle;
+        if (angleDelta > Math.PI) angleDelta -= Math.PI * 2;
+        if (angleDelta < -Math.PI) angleDelta += Math.PI * 2;
+        
+        // Deadzone check: Ignore micro-jitters (less than 0.002 radians)
+        if (Math.abs(angleDelta) > 0.002) {
+            targetCamTheta += angleDelta * 2.0;
+        }
+    }
+    prevHandAngle = currentAngle;
+
+    let totalDist = 0;
+    for(let i=0; i<4; i++) {
+        totalDist += Math.hypot(landmarks[[8,12,16,20][i]].x - landmarks[[5,9,13,17][i]].x, landmarks[[8,12,16,20][i]].y - landmarks[[5,9,13,17][i]].y);
+    }
+    const avgFingerExt = totalDist / 4;
+    const isFist = avgFingerExt < 0.12;
+    const isOpenHand = avgFingerExt > 0.26;
+
+    if (smoothHandSize !== 0) {
+        if (lastSize === null) {
+            lastSize = smoothHandSize;
+        }
+        let sizeDelta = smoothHandSize - lastSize;
+        
+        if (isFist && sizeDelta < 0) {
+            uiGesture.innerText = "演示拉远...";
+            const easeSpeed = Math.pow(targetCamRadius, 1.6) * 1.5;
+            targetCamRadius += Math.abs(sizeDelta) * easeSpeed;
+        } else if (isOpenHand && sizeDelta > 0) {
+            uiGesture.innerText = "演示推进...";
+            const remainingDist = Math.max(0.1, targetCamRadius - minCamRadius);
+            const easeSpeed = Math.sqrt(remainingDist) * 35.0;
+            targetCamRadius -= Math.abs(sizeDelta) * easeSpeed;
+        } else {
+            uiGesture.innerText = isFist ? "✊ 握拳锁定" : (isOpenHand ? "🖐️ 五指张开" : "🔮 信号稳定捕捉");
+        }
+        lastSize = smoothHandSize;
+    }
+
+    targetCamRadius = THREE.MathUtils.clamp(targetCamRadius, minCamRadius, maxCamRadius);
+}
+
+function updateCameraPosition() {
+    camera.position.x = camRadius * Math.sin(camTheta);
+    camera.position.z = camRadius * Math.cos(camTheta);
+    camera.position.y = 8; 
+    camera.lookAt(0, 0, 0);
+    uiDist.innerText = camRadius.toFixed(2);
+    uiAngle.innerText = ((camTheta * 180) / Math.PI % 360).toFixed(1) + '°';
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+    const uTime = clock.getElapsedTime();
+
+    // 动态传输全局时间到着色器，激活流体波动方程
+    planetParticles.material.uniforms.uTime.value = uTime;
+    ring1Particles.material.uniforms.uTime.value = uTime;
+    ring2Particles.material.uniforms.uTime.value = uTime;
+
+    // 极速 Lerp 插值运算，保持电影级运镜丝滑
+    camRadius += (targetCamRadius - camRadius) * 0.08;
+    camTheta += (targetCamTheta - camTheta) * 0.08;
+    updateCameraPosition();
+    
+    renderer.render(scene, camera);
+}
+
+function onWindowResize() {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function initFullScreenLogic() {
+    const fsBtn = document.getElementById('fullscreen-btn');
+    fsBtn.addEventListener('click', toggleFullScreen);
+    function toggleFullScreen() {
+        if (!document.fullscreenElement) {
+            document.documentElement.requestFullscreen().catch(err => { console.error(err); });
+            fsBtn.innerText = "退出艺术模式";
+        } else {
+            if (document.exitFullscreen) {
+                document.exitFullscreen();
+                fsBtn.innerText = "进入全屏艺术装置模式";
+            }
+        }
+    }
+    document.addEventListener('fullscreenchange', () => {
+        if (!document.fullscreenElement) { fsBtn.innerText = "进入全屏艺术装置模式"; } 
+        else { fsBtn.innerText = "退出艺术模式"; }
+    });
+}
+</script>
+</body>
+</html>
